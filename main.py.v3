@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Offline Smart Doorbell. Usage: python3 main.py [source]"""
+import cv2, sys, time, signal, logging, threading
+from config import Config
+from inference_pipeline import InferencePipeline
+from flash_server import DashboardServer
+from utils import save_snapshot, resize_keep_aspect, log_detection
+
+Config.ensure_dirs()
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[logging.FileHandler(Config.LOG_FILE), logging.StreamHandler(sys.stdout)],
+)
+logger = logging.getLogger("main")
+
+
+def open_source(src):
+    if isinstance(src, str) and src.isdigit():
+        src = int(src)
+    if isinstance(src, int) or str(src).startswith("/dev/video"):
+        cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap, True
+    return cv2.VideoCapture(src), False
+
+
+class Grabber:
+    """Reads the camera in a thread so inference always gets the newest frame."""
+    def __init__(self, cap):
+        self.cap, self.frame, self.seq = cap, None, 0
+        self.ok, self.running = True, True
+        self.lock = threading.Lock()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        fails = 0
+        while self.running:
+            ok, f = self.cap.read()
+            if not ok:
+                fails += 1
+                if fails > 30:
+                    self.ok = False
+                    return
+                time.sleep(0.05)
+                continue
+            fails = 0
+            with self.lock:
+                self.frame, self.seq = f, self.seq + 1
+
+    def get(self):
+        with self.lock:
+            return self.frame, self.seq
+
+
+class DoorbellSystem:
+    def __init__(self, source):
+        self.cfg = Config()
+        self.source = source
+        self.running = False
+        logger.info("=== Offline Smart Doorbell | source=%s ===", source)
+        self.cap, self.live = open_source(source)
+        if not self.cap.isOpened():
+            logger.critical("Cannot open source %s", source)
+            sys.exit(1)
+        self.grab = Grabber(self.cap) if self.live else None
+        self.pipeline = InferencePipeline()
+        self.dashboard = DashboardServer()
+        self._last_evt, self._seq, self._lat = 0.0, -1, []
+        signal.signal(signal.SIGINT, self._stop)
+        signal.signal(signal.SIGTERM, self._stop)
+
+    def _stop(self, *_):
+        self.running = False
+
+    def next_frame(self):
+        if self.live:
+            while self.running and self.grab.ok:
+                f, seq = self.grab.get()
+                if f is not None and seq != self._seq:
+                    self._seq = seq
+                    return f.copy()
+                time.sleep(0.004)
+            return None
+        ok, f = self.cap.read()
+        if not ok:
+            self.cap.release()
+            self.cap, _ = open_source(self.source)
+            time.sleep(0.2)
+            return None
+        return f
+
+    def run(self):
+        self.dashboard.run_background()
+        time.sleep(1)
+        self.running = True
+        logger.info("Dashboard -> http://<board-ip>:%d", self.cfg.FLASK_PORT)
+        n = 0
+        while self.running:
+            frame = self.next_frame()
+            if frame is None:
+                if self.live and not self.grab.ok:
+                    logger.error("Camera failing, stopping.")
+                    break
+                continue
+            t0 = time.time()
+            frame = resize_keep_aspect(frame, self.cfg.FRAME_WIDTH)
+            annotated, alerts, all_dets, fps = self.pipeline.process(frame)
+            lat = (time.time() - t0) * 1000
+            self._lat.append(lat)
+            n += 1
+            if n % 20 == 0:
+                logger.info("frames=%d avg_latency=%.0f ms fps=%.1f",
+                            n, sum(self._lat[-20:]) / 20, fps)
+
+            if alerts and time.time() - self._last_evt > self.cfg.DOORBELL_EVENT_COOLDOWN:
+                self._last_evt = time.time()
+                path = save_snapshot(annotated, alerts)
+                logger.info("DOORBELL EVENT (%.0f ms): %s -> %s", lat,
+                            "; ".join(log_detection(a) for a in alerts), path)
+                self.dashboard.broadcast(alerts)
+            self.dashboard.update_frame(annotated)
+        if self.grab:
+            self.grab.running = False
+        self.cap.release()
+        logger.info("Stopped.")
+
+
+if __name__ == "__main__":
+    src = sys.argv[1] if len(sys.argv) > 1 else Config.CAMERA_SOURCE
+    DoorbellSystem(src).run()

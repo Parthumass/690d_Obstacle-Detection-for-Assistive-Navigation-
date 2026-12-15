@@ -1,0 +1,6 @@
+# For teacher/ and student/ training scripts, on a PC/GPU only. The board does not need these.
+ultralytics>=8.1
+onnx
+onnxruntime
+opencv-python
+pyyaml

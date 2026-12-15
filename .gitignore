@@ -1,0 +1,9 @@
+__pycache__/
+# recordings, teacher labels and training runs (large, regenerate with teacher/ + student/ scripts)
+data/
+runs/
+# downloaded ultralytics weights
+*.pt
+# models: only the distilled student is kept in git
+models/*
+!models/yolov8n_distilled.onnx
